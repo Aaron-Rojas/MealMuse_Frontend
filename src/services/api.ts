@@ -6,6 +6,8 @@ const ACCESS_TOKEN_KEY = 'mealmuse_access_token';
 const REQUEST_TIMEOUT_MS = 15000;
 const RECIPE_GENERATION_TIMEOUT_MS = 60000;
 let authenticationExpiredHandler: (() => void) | null = null;
+let activeUserId: string | null = null;
+const sessionClearListeners = new Set<(userId: string | null) => void>();
 
 type FavoriteRead = {
   id: string;
@@ -14,18 +16,60 @@ type FavoriteRead = {
   fecha_guardado: string;
 };
 
-let favoritesCache: FavoriteRead[] | null = null;
+type FavoritesSource = {
+  getItems: () => FavoriteRead[] | null;
+  setItems: (items: FavoriteRead[] | null) => void;
+};
+let favoritesSource: FavoritesSource | null = null;
+
+export function registerFavoritesSource(source: FavoritesSource) {
+  favoritesSource = source;
+  return () => {
+    if (favoritesSource === source) favoritesSource = null;
+  };
+}
+
+export function getActiveUserId(): string | null {
+  return activeUserId;
+}
+
+export function getErrorCode(error: unknown): string | null {
+  if (!error || typeof error !== 'object') return null;
+  const data = (error as { data?: unknown }).data;
+  if (!data || typeof data !== 'object') return null;
+  const detail = (data as Record<string, unknown>).detail;
+  if (!detail || typeof detail !== 'object') return null;
+  const code = (detail as Record<string, unknown>).code;
+  return typeof code === 'string' ? code : null;
+}
+
+export function registerSessionClearListener(fn: (userId: string | null) => void) {
+  sessionClearListeners.add(fn);
+  return () => sessionClearListeners.delete(fn);
+}
+
+function notifySessionClear() {
+  sessionClearListeners.forEach((listener) => {
+    try {
+      listener(activeUserId);
+    } catch (error) {
+      console.warn('Session clear listener failed', error);
+    }
+  });
+  activeUserId = null;
+}
 
 export function setAuthenticationExpiredHandler(handler: (() => void) | null) {
   authenticationExpiredHandler = handler;
 }
 
 export function getCachedFavorites(): FavoriteRead[] | null {
-  return favoritesCache ? [...favoritesCache] : null;
+  const items = favoritesSource?.getItems();
+  return items ? [...items] : null;
 }
 
 export function clearFavoritesCache() {
-  favoritesCache = null;
+  favoritesSource?.setItems(null);
 }
 
 function parseErrorResponse(value: unknown): string {
@@ -37,6 +81,7 @@ function parseErrorResponse(value: unknown): string {
     if (typeof candidate.detail === 'object') {
       const detail = candidate.detail as Record<string, unknown>;
       if (typeof detail.msg === 'string') return detail.msg;
+      if (typeof detail.message === 'string') return detail.message;
     }
     if (typeof candidate.message === 'string') return candidate.message;
     if (typeof candidate.error === 'string') return candidate.error;
@@ -76,6 +121,7 @@ async function ensureStoredSession() {
   const token = await getAccessToken();
   if (token) return token;
   clearFavoritesCache();
+  notifySessionClear();
   try {
     if (auth.currentUser) {
       await auth.signOut();
@@ -143,6 +189,7 @@ async function requestJson<T>(
     if (res.status === 401) {
       await clearAccessToken();
       clearFavoritesCache();
+      notifySessionClear();
       try {
         if (auth.currentUser) {
           await auth.signOut();
@@ -247,6 +294,13 @@ export async function syncWithBackend(idToken: string) {
   if (payload?.access_token) {
     clearFavoritesCache();
     await setAccessToken(payload.access_token);
+    const userId = payload?.user?.id;
+    if (typeof userId === 'string' || typeof userId === 'number') {
+      const nextUserId = String(userId);
+      if (activeUserId && activeUserId !== nextUserId) notifySessionClear();
+      clearFavoritesCache();
+      activeUserId = String(userId);
+    }
   }
 
   return payload;
@@ -257,6 +311,7 @@ export async function logoutFromBackend() {
   if (!token) {
     await clearAccessToken();
     clearFavoritesCache();
+    notifySessionClear();
     if (auth.currentUser) {
       await auth.signOut();
     }
@@ -277,6 +332,7 @@ export async function logoutFromBackend() {
       await clearAccessToken();
     } finally {
       clearFavoritesCache();
+      notifySessionClear();
       if (auth.currentUser) {
         await auth.signOut();
       }
@@ -286,6 +342,38 @@ export async function logoutFromBackend() {
 
 export async function getProfile() {
   return requestJson('/api/v1/users/profile', { method: 'GET' }, { requireAuth: true });
+}
+
+export async function getDistricts() {
+  return requestJson<unknown[]>('/api/v1/geo/districts', { method: 'GET' }, { requireAuth: true });
+}
+
+export async function getLocation() {
+  return requestJson('/api/v1/users/location', { method: 'GET' }, { requireAuth: true });
+}
+
+export async function updateLocation(data: { district_id: string; direccion_referencia?: string }) {
+  return requestJson('/api/v1/users/location', {
+    method: 'PUT',
+    body: JSON.stringify({
+      district_id: data.district_id,
+      direccion_referencia: data.direccion_referencia?.trim() || undefined,
+    }),
+  }, { requireAuth: true });
+}
+
+export async function getNearbyStores({ lat, lng, radio_m = 1500 }: { lat: number; lng: number; radio_m?: number }) {
+  const params = new URLSearchParams({
+    lat: String(lat),
+    lng: String(lng),
+    radio_m: String(radio_m),
+  });
+  return requestJson<unknown[]>(`/api/v1/stores/nearby?${params.toString()}`, { method: 'GET' }, { requireAuth: true });
+}
+
+export async function getStoreRoute(storeId: string | number, { lat, lng }: { lat: number; lng: number }) {
+  const params = new URLSearchParams({ lat: String(lat), lng: String(lng) });
+  return requestJson(`/api/v1/stores/${encodeURIComponent(String(storeId))}/route?${params.toString()}`, { method: 'GET' }, { requireAuth: true });
 }
 
 export async function updateProfileRestrictions(allergies: string[]) {
@@ -376,13 +464,15 @@ function normalizeFavoriteRead(value: unknown): FavoriteRead {
 }
 
 export async function listFavorites({ refresh = false }: { refresh?: boolean } = {}): Promise<FavoriteRead[]> {
-  if (favoritesCache && !refresh) return [...favoritesCache];
+  const cached = favoritesSource?.getItems();
+  if (cached && !refresh) return [...cached];
   const favorites = await requestJson<unknown>('/api/v1/recipes/favorites', { method: 'GET' }, { requireAuth: true });
   if (!Array.isArray(favorites)) {
     throw new Error('La lista de favoritas no tiene un formato válido');
   }
-  favoritesCache = favorites.map(normalizeFavoriteRead);
-  return [...favoritesCache];
+  const normalized = favorites.map(normalizeFavoriteRead);
+  favoritesSource?.setItems(normalized);
+  return [...normalized];
 }
 
 export async function saveFavorite(recipe: Record<string, unknown>): Promise<FavoriteRead> {
@@ -400,10 +490,11 @@ export async function saveFavorite(recipe: Record<string, unknown>): Promise<Fav
   }
 
   const normalized = normalizeFavoriteRead(favorite);
-  favoritesCache = [
+  const current = favoritesSource?.getItems() || [];
+  favoritesSource?.setItems([
     normalized,
-    ...(favoritesCache || []).filter((item) => item.nombre !== normalized.nombre),
-  ];
+    ...current.filter((item) => item.nombre !== normalized.nombre),
+  ]);
   return normalized;
 }
 
@@ -415,13 +506,13 @@ export async function getFavorite(id: string): Promise<FavoriteRead> {
 export async function deleteFavorite(id: string) {
   try {
     const result = await requestJson(`/api/v1/recipes/favorites/${id}`, { method: 'DELETE' }, { requireAuth: true });
-    if (favoritesCache) {
-      favoritesCache = favoritesCache.filter((item) => item.id !== id);
-    }
+    const current = favoritesSource?.getItems();
+    if (current) favoritesSource?.setItems(current.filter((item) => item.id !== id));
     return result;
   } catch (error) {
-    if (error instanceof Error && 'status' in error && error.status === 404 && favoritesCache) {
-      favoritesCache = favoritesCache.filter((item) => item.id !== id);
+    if (error instanceof Error && 'status' in error && error.status === 404) {
+      const current = favoritesSource?.getItems();
+      if (current) favoritesSource?.setItems(current.filter((item) => item.id !== id));
     }
     throw error;
   }
